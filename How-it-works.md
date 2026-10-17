@@ -1,54 +1,28 @@
 ## Overview
 
-This page explains the design. To use the extension you need none of it: see the
-[README](https://github.com/hilman2/weewx-livedata#readme) for installing,
-setting a URL, and reading the file from a page.
+This page explains the implementation and file format. For installation and
+configuration, see the [README](https://github.com/hilman2/weewx-livedata#readme).
 
-## The gap this fills
-
-WeeWX renders its reports once per archive interval. Five minutes is the usual
-setting, so a page built by a report shows a reading up to five minutes old.
-That is the normal state of affairs and it is fine for almost everything a
-report does.
-
-It is not fine for a page someone is watching. A wind gust that arrived twenty
-seconds ago should be on the screen.
-
-The usual answers are MQTT, a websocket, or a small server at the station. All
-three want something the station cannot always give: a broker to run, a port
-open on a home connection, or a fixed address. This one posts outward instead.
-Nothing has to reach the station.
+The WeeWX service collects LOOP readings and sends them to `live.php`. The PHP
+endpoint writes `live.json` beside your pages. A visitor reads that static file,
+without running PHP or querying the station's database. The station initiates
+the connection, so it does not need an incoming port or a fixed address.
 
 ## Where the readings come from
 
-The service binds to `NEW_LOOP_PACKET`. Every packet updates a cache and is
-offered to a posting thread, which decides whether enough time has passed since
-the last post. Deciding it in the service would mean keeping the time of the
-last post in two places.
+The service binds to `NEW_LOOP_PACKET`. Each packet updates a
+`weewx.restx.CachedValues` cache and queues a snapshot for the posting thread.
+The thread applies `post_interval`.
 
-The cache is `weewx.restx.CachedValues`, the same class the RESTful uploaders
-use. It holds the last value seen for each observation, with the time it was
-seen, rather than the last packet.
+A LOOP packet can contain only some observations. The cache keeps the latest
+value and timestamp for each observation, so a packet containing wind does not
+remove a temperature reading from an earlier packet.
 
-That distinction matters. A Vantage sends temperature in one packet and wind in
-the next. A page fed from raw packets would show readings appearing and
-vanishing every few seconds. A page fed from the cache sees all of them, each as
-recent as it happens to be.
+`CachedValues.get_packet()` uses a stale age of 960 seconds here. Values that
+have not arrived for sixteen minutes are omitted from `current`. Observations
+that have never arrived, or whose latest value is `None`, are also omitted.
 
-## Staleness
-
-`get_packet()` takes a `stale_age`, and the default of 960 seconds is used here.
-A reading not seen for sixteen minutes is left out of the file altogether.
-
-This is what lets a page tell "no such sensor" from "that sensor has stopped".
-An observation missing from `current` is one or the other, and both are true
-statements about the station right now. An observation present with an old value
-would be a lie.
-
-## Why the file holds raw values
-
-The body carries the numbers as the station measured them, with the unit system
-they are in, and no formatting:
+## The live file
 
 ``` json
 {
@@ -59,55 +33,49 @@ they are in, and no formatting:
 }
 ```
 
-Formatted text would have to be formatted for someone. A station running two
-reports, one metric and one US, would need two files. A page offering the reader
-a choice of units could not offer it, because the choice was made before the
-file was written.
+`dateTime` is the Unix timestamp, in seconds, of the LOOP packet that prompted
+the snapshot. A page can compare it with the current time to show the age of the
+readings. Individual observations can be older because they come from the
+cache.
 
-Raw numbers make one file serve every report of a station, whatever units,
-language and precision each of them renders in. The conversion table is already
-published: `weewx.jsongenerator` writes it into `index.json`, so a page drawing
-its charts from those files has everything it needs to convert a live reading
-too.
+`usUnits` identifies the unit system of the LOOP readings. WeeWX uses `1` for
+US, `16` for METRIC and `17` for METRICWX. `current` holds raw values in that
+system, without labels or number formatting. For example, `outTemp` is in
+Fahrenheit for US and Celsius for METRIC and METRICWX. The page chooses how to
+convert and display the values.
 
-`usUnits` says which system the numbers are in, `1` for US and `16` for METRICWX,
-the same codes WeeWX uses everywhere else.
+An absent observation is unavailable. A value of zero is a valid reading.
 
-## The extremes
+`day` holds a `min` and `max` for each observation selected by `extremes`. Either
+can be `null` when no value is available. With no observations selected, `day`
+is an empty object.
 
-`day` carries the high and low so far today, for the observations named in the
-`extremes` option. They come from two places.
+## Daily extremes
 
-On every archive record they are read from the daily summaries, which is the
-moment those summaries are current. Between records they are raised from LOOP
-packets, so a high reached thirty seconds ago is already in the file. The
-database read costs two queries per name per archive record. The LOOP raising
-costs nothing.
+The service reads the configured observations' daily minimum and maximum from
+the database at startup and after each new archive record. The database binding
+is selected with `data_binding`.
 
-Set `extremes` to nothing and the `day` block is empty. A page that does not show
-today's range should do that.
+Between archive records, LOOP packets update the cached extremes when they
+contain a new minimum or maximum. This lets a newly reached high appear in the
+next post.
 
-## What it costs
+Each selected observation needs two aggregate queries per refresh. Setting
+`extremes` empty disables these queries and the LOOP updates to daily extremes.
 
-The body of a well equipped station is about 1.1 kB. At the default ten seconds
-that is 8,600 posts and roughly 10 MB a day, out of the station and into one file
-on the web space.
+## Posting
 
-Two seconds instead of ten is 43,000 posts a day. Some shared hosts will not
-have that, and it is worth knowing before setting it. The station itself does
-not care: every LOOP packet updates the cache whatever the interval says, so the
-cost is on the receiving end.
+`LiveDataThread` uses WeeWX's `RESTThread` to send requests outside the engine
+thread. It applies the posting interval, trims queued snapshots when a backlog
+builds up, and retries failed posts. The default `max_backlog` is `1`.
 
-Posting happens on `RESTThread`, off the engine thread, with `max_backlog=1`. If
-the web host is slow or unreachable the station does not wait, and a payload
-that could not be sent is dropped rather than queued. The next one is ten seconds
-away and more current anyway.
+At the default ten-second interval, there can be 8,640 posts per day. A shorter
+interval increases the number of PHP requests. Every LOOP packet updates the
+cache regardless of the posting interval.
 
-## What it does not do
+The service signs each request with the shared key. The
+[endpoint contract](The-endpoint-contract) describes the headers and checks.
 
-No history. The file is a snapshot and each post replaces the last. Anything
-older than the current reading comes from the archive files
-`weewx.jsongenerator` writes, which is a different problem already solved.
-
-No formatting, no labels, no translation. Those belong to whatever displays the
-numbers.
+Each accepted post replaces `live.json`. The file contains the latest snapshot,
+not a history of earlier posts. If the station stops posting, the file remains
+readable with its last timestamp.
